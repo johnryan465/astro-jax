@@ -1,60 +1,57 @@
+"""Multi-body physics system with RK4 stepping (pure JAX)."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
-from astrojax.physics.actuators import Actuator
-from astrojax.physics.forces import ForceConfig
+from typing import Sequence
+
+import jax
+import jax.numpy as jnp
+
+from astrojax.physics.actuators.actuators import Actuator
 from astrojax.physics.forces.forces import Force
 from astrojax.physics.integrator import Integrator
-import jumpy as jp
 from astrojax.physics.linkage.base import Linkage
-
-from astrojax.state import Pos, PosVel, TimeDerivatives
-from brax import pytree
+from astrojax.state.state import PosVel, TimeDerivatives
 
 
-@dataclass
+@dataclass(frozen=True)
 class SystemConfig:
     dt: float
     substeps: int
     num_bodies: int
 
 
-@pytree.register
 class System:
-    """
-    This is a system which defines the physics of the system.
-    
-    Our system operates on a set of bodies, the state of these bodies are described their position, velocity, rotation and angular velocity.
+    """Multi-body physics system stepping actuators, external forces, and linkages with RK4."""
 
-    We apply forces to these bodies, and the system will update these states.
-    Our actions are passed to "actuators" which lead to an additional set of forces/accelerations which are then applied to the bodies.
-    Our system also contains linages which are used to constrain the movement of the bodies relative to each other, 
-    we can effectively view these as forces in which 2 bodies can impact each other.
-
-    """
-
-    def __init__(self, config: SystemConfig, actuators: List[Actuator], forces: List[Force], linkages: List[Linkage]) -> None:
+    def __init__(
+        self,
+        config: SystemConfig,
+        actuators: Sequence[Actuator] = (),
+        forces: Sequence[Force] = (),
+        linkages: Sequence[Linkage] = (),
+    ) -> None:
         self.config = config
-        self.integrator = Integrator(self.config.dt, self.config.num_bodies)
-        self.actuators = actuators
-        self.forces = forces
-        self.linkages = linkages
+        self.integrator = Integrator(dt=config.dt / config.substeps)
+        self.actuators = tuple(actuators)
+        self.forces = tuple(forces)
+        self.linkages = tuple(linkages)
 
-    def step(self, state: PosVel, act: jp.ndarray) -> PosVel:
-        def substep(carry, _):
-            qp, info = carry
+    def acceleration(self, qp: PosVel, act: jnp.ndarray) -> TimeDerivatives:
+        acc = TimeDerivatives.zero(shape=(self.config.num_bodies,))
+        for linkage in self.linkages:
+            acc = acc + linkage.apply(qp)
+        for actuator in self.actuators:
+            acc = acc + actuator.apply(qp, act)
+        for force in self.forces:
+            acc = acc + force.apply(qp)
+        return acc
 
-            zero = TimeDerivatives.zero(shape=(self.config.num_bodies,))
-            dp_l = sum([j.apply(qp) for j in self.linkages], zero)
-            dp_a = sum([a.apply(qp, act) for a in self.actuators], zero)
-            dp_f = sum([f.apply(qp) for f in self.forces], zero)
-            qp = self.integrator.update(qp, acc_p=dp_a + dp_f + dp_l)
-            qp = self.integrator.kinetic(qp)
-            return (qp, info), ()
-        info = 0
+    def step(self, state: PosVel, act: jnp.ndarray) -> PosVel:
+        def substep(qp: PosVel, _):
+            next_qp = self.integrator.rk4_step(qp, lambda s: self.acceleration(s, act))
+            return next_qp, None
 
-        (state, info), _ = jp.scan(
-            substep,
-            (state, info),
-            (),
-            self.config.substeps)
-        return state
+        next_state, _ = jax.lax.scan(substep, state, xs=None, length=self.config.substeps)
+        return next_state

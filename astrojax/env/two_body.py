@@ -1,110 +1,62 @@
-from typing import List
-from gym import Space
+"""Two-body orbital mechanics benchmark environment (pure JAX)."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
-from astrojax.env.base import Env
-from astrojax.physics import actuators
-from astrojax.physics.actuators.actuators import Actuator
-from astrojax.physics.actuators.thruster import Thruster
+
+import jax.numpy as jnp
+
 from astrojax.physics.bodies import Body, BodyConfig
-from astrojax.physics.forces.forces import Force
-from astrojax.physics.forces.forces_config import ForceConfig
-from astrojax.physics.linkage.base import Linkage
 from astrojax.physics.linkage.gravity import GravityLinkageConfig, TwoBodyGravity
 from astrojax.physics.system import System, SystemConfig
-import jumpy as jp
-
 from astrojax.state.state import PosVel
 
-@dataclass
-class Earth:
-    mass: float = 10.0
-    inertia: jp.ndarray = jp.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
 
-@dataclass
-class Spacecraft:
-    mass: float = 1.0
-    inertia: jp.ndarray = jp.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+@dataclass(frozen=True)
+class TwoBodyConfig:
+    earth_mass: float = 10.0
+    spacecraft_mass: float = 1.0
+    gravity_coeff: float = 1.0
+    dt: float = 0.05
+    substeps: int = 5
 
 
-class TwoBody(Env):
-    def __init__(self) -> None:
-        self.earth = Earth()
-        self.spacecraft = Spacecraft()
-        self.num_bodies = 2
+class TwoBody:
+    """Pure functional two-body gravitational orbit environment."""
 
-        config = SystemConfig(dt=0.01, substeps=5, num_bodies=self.num_bodies)
-
-        self.body = self.create_body()
-        forces = self.create_forces()
-        linkages = self.create_linkages()
-        actuators = self.create_actuators()
-
-        self.system = System(config, actuators=actuators, forces=forces, linkages=linkages)
-
-        self.state = self.create_state() 
-        super().__init__()
-
-    
-
-    def create_body(self) -> Body:
-        earth_config = BodyConfig(
-            mass=self.earth.mass,
-            inertia=self.earth.inertia,
-            name="earth",
-            frozen=False
-        )
-        spacecraft_config = BodyConfig(
-            mass=self.spacecraft.mass,
-            inertia=self.spacecraft.inertia,
-            name="spacecraft",
-            frozen=False
-        )
-        return Body([
-            earth_config,
-            spacecraft_config
+    def __init__(self, cfg: TwoBodyConfig = TwoBodyConfig()) -> None:
+        self.cfg = cfg
+        eye = jnp.eye(3)
+        self.body = Body.from_configs([
+            BodyConfig(mass=cfg.earth_mass, inertia=eye, name="earth", frozen=False),
+            BodyConfig(mass=cfg.spacecraft_mass, inertia=eye, name="spacecraft", frozen=False),
         ])
-
-    def create_actuators(self) -> List[Actuator]:
-        return []
-
-    def create_forces(self) -> List[Force]:
-        return []
-
-    def create_state(self) -> PosVel:
-        return PosVel(
-            pos=jp.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]),
-            vel=jp.array([[0.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
-            ang=jp.array([[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]),
-            rot=jp.array([[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]]),
-        )
-
-    def create_linkages(self) -> List[Linkage]:
-        # The first linkage we create is gravity.
-        gravity = TwoBodyGravity(
-            body=self.body,
-            linkages=[
+        gravity = TwoBodyGravity.from_configs(
+            self.body,
+            [
                 GravityLinkageConfig(
                     parent_name="earth",
                     child_name="spacecraft",
-                    parent_mass=self.earth.mass,
-                    child_mass=self.spacecraft.mass,
-                    parent_idx=0,
-                    child_idx=1,
+                    parent_mass=cfg.earth_mass,
+                    child_mass=cfg.spacecraft_mass,
+                    gravity_coeff=cfg.gravity_coeff,
                 )
-            ]
-
+            ],
         )
-        return [gravity]
+        self.system = System(
+            SystemConfig(dt=cfg.dt, substeps=cfg.substeps, num_bodies=2),
+            linkages=[gravity],
+        )
 
+    def reset(self) -> PosVel:
+        """Circular-ish two-body initial state with scalar-first identity quaternions."""
+        return PosVel(
+            pos=jnp.array([[0.0, 0.0, 0.0], [5.0, 0.0, 0.0]]),
+            vel=jnp.array([[0.0, 0.0, 0.0], [0.0, jnp.sqrt(self.cfg.gravity_coeff * self.cfg.earth_mass / 5.0), 0.0]]),
+            ang=jnp.zeros((2, 3)),
+            rot=jnp.array([[1.0, 0.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0]]),
+        )
 
-    def step(self, action: jp.ndarray) -> PosVel:
-        self.state = self.system.step(state=self.state, act=action)
-        return self.state
-
-    def reset(self) -> None:
-        self.state = self.create_state()
-
-    def draw(self) -> None:
-        pass
-
-    
+    def step(self, state: PosVel, action: jnp.ndarray | None = None) -> PosVel:
+        act = jnp.zeros(3) if action is None else action
+        return self.system.step(state, act)

@@ -1,112 +1,77 @@
-from typing import Tuple
+"""State containers for astro-jax (pure Flax/JAX pytrees)."""
+
+from __future__ import annotations
+
+import jax.numpy as jnp
 from flax import struct
-from abc import ABC
-import jumpy as jp
-from brax import math
 
-
-class State(ABC):
-    pass
+from astrojax import math as amath
 
 
 @struct.dataclass
-class Pos(object):
-    """
-    Positions of some object in a particular frame.
+class Pos:
+    """Positions and scalar-first unit quaternion attitudes [w, x, y, z]."""
 
-    rotation is a quaternion about the center of mass
-    """
-    rot: jp.ndarray
-    pos: jp.ndarray
+    rot: jnp.ndarray  # (..., 4) [w, x, y, z]
+    pos: jnp.ndarray  # (..., 3) meters
 
     @classmethod
-    def zero(cls, shape=()):
-        return cls(
-            pos=jp.zeros(shape + (3,)),
-            rot=jp.tile(jp.array([1., 0., 0., 0]), reps=shape + (1,)))
+    def zero(cls, shape: tuple[int, ...] = ()) -> Pos:
+        rot = jnp.broadcast_to(amath.quat_identity(), shape + (4,)).copy()
+        return cls(rot=rot, pos=jnp.zeros(shape + (3,)))
 
-    def __add__(self, other):
-        if isinstance(other, Pos):
-            return Pos(
-                rot=self.rot + other.rot,
-                pos=self.pos + other.pos)
-        return (PosVel.zero() + self) + other
+    def __add__(self, other: Pos) -> Pos:
+        return Pos(rot=self.rot + other.rot, pos=self.pos + other.pos)
 
 
 @struct.dataclass
-class TimeDerivatives(object):
-    """
-    Velocities of some object with respect to some frame.
-    """
-    vel: jp.ndarray
-    ang: jp.ndarray
+class TimeDerivatives:
+    """Linear and angular velocity (or acceleration) increments."""
 
-    @ classmethod
-    def zero(cls, shape=()):
+    vel: jnp.ndarray  # (..., 3)
+    ang: jnp.ndarray  # (..., 3)
+
+    @classmethod
+    def zero(cls, shape: tuple[int, ...] = ()) -> TimeDerivatives:
+        return cls(vel=jnp.zeros(shape + (3,)), ang=jnp.zeros(shape + (3,)))
+
+    def __add__(self, other: TimeDerivatives) -> TimeDerivatives:
+        return TimeDerivatives(vel=self.vel + other.vel, ang=self.ang + other.ang)
+
+
+@struct.dataclass
+class PosVel:
+    """Multi-body translational and rotational state (scalar-first quaternions)."""
+
+    rot: jnp.ndarray  # (..., 4) [w, x, y, z]
+    pos: jnp.ndarray  # (..., 3)
+    vel: jnp.ndarray  # (..., 3)
+    ang: jnp.ndarray  # (..., 3) body-frame angular velocity (rad/s)
+
+    @classmethod
+    def zero(cls, shape: tuple[int, ...] = ()) -> PosVel:
+        rot = jnp.broadcast_to(amath.quat_identity(), shape + (4,)).copy()
         return cls(
-            vel=jp.zeros(shape + (3,)),
-            ang=jp.zeros(shape + (3,)))
+            rot=rot,
+            pos=jnp.zeros(shape + (3,)),
+            vel=jnp.zeros(shape + (3,)),
+            ang=jnp.zeros(shape + (3,)),
+        )
 
-    def __add__(self, other):
-        if isinstance(other, TimeDerivatives):
-            return TimeDerivatives(
-                vel=self.vel + other.vel,
-                ang=self.ang + other.ang)
-        return (PosVel.zero() + self) + other
+    def to_world(self, rpos_body: jnp.ndarray) -> tuple[jnp.ndarray, jnp.ndarray]:
+        rpos_off = amath.quat_rotate(self.rot, rpos_body)
+        omega_world = amath.quat_rotate(self.rot, self.ang)
+        rvel = jnp.cross(omega_world, rpos_off)
+        return self.pos + rpos_off, self.vel + rvel
 
 
-@ struct.dataclass
-class PosVel(object):
-    rot: jp.ndarray
-    pos: jp.ndarray
-    vel: jp.ndarray
-    ang: jp.ndarray
+@struct.dataclass
+class SatelliteState:
+    """Full 6-DOF spacecraft state with 3-axis reaction wheels and simulation clock."""
 
-    @ classmethod
-    def zero(cls, shape=()):
-        return cls(
-            pos=jp.zeros(shape + (3,)),
-            rot=jp.tile(jp.array([1., 0., 0., 0]), reps=shape + (1,)),
-            vel=jp.zeros(shape + (3,)),
-            ang=jp.zeros(shape + (3,)))
-
-    def __add__(self, other):
-        if isinstance(other, PosVel):
-            return PosVel(
-                pos=self.pos + other.pos,
-                rot=self.rot + other.rot,
-                vel=self.vel + other.vel,
-                ang=self.ang + other.ang)
-        elif isinstance(other, Pos):
-            return PosVel(
-                pos=self.pos + other.pos,
-                rot=self.rot + other.rot,
-                vel=self.vel,
-                ang=self.ang)
-        elif isinstance(other, TimeDerivatives):
-            return PosVel(
-                pos=self.pos,
-                rot=self.rot,
-                vel=self.vel + other.vel,
-                ang=self.ang + other.ang)
-        raise NotImplementedError
-
-    def to_world(self, rpos: jp.ndarray) -> Tuple[jp.ndarray, jp.ndarray]:
-        """Returns world information about a point relative to a part.
-        Args:
-        rpos: Point relative to center of mass of part.
-        Returns:
-        A 2-tuple containing:
-            * World-space coordinates of rpos
-            * World-space velocity of rpos
-        """
-        rpos_off = math.rotate(rpos, self.rot)
-        rvel = jp.cross(self.ang, rpos_off)
-        return (self.pos + rpos_off, self.vel + rvel)
-
-    def world_velocity(self, pos: jp.ndarray) -> jp.ndarray:
-        """Returns the velocity of the point on a rigidbody in world space.
-        Args:
-        pos: World space position which to use for velocity calculation.
-        """
-        return self.vel + jp.cross(self.ang, pos - self.pos)
+    q: jnp.ndarray  # (4,) body-to-ECI unit quaternion, scalar-first [w, x, y, z]
+    omega: jnp.ndarray  # (3,) body-frame angular velocity (rad/s)
+    h_wheel: jnp.ndarray  # (3,) reaction-wheel angular momentum along body axes (N*m*s)
+    r: jnp.ndarray  # (3,) ECI position (m)
+    v: jnp.ndarray  # (3,) ECI velocity (m/s)
+    t_sec: jnp.ndarray  # () elapsed simulation time (s) for Earth rotation / GMST

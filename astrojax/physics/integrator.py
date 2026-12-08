@@ -1,98 +1,61 @@
-from abc import ABC
-from typing import Optional
+"""Multi-body numerical integrators (symplectic Euler and RK4)."""
+
+from __future__ import annotations
+
+from typing import Callable
 
 import jax
-import jumpy as jp
-from astrojax.state.state import Pos, PosVel, TimeDerivatives
-from brax import pytree
+import jax.numpy as jnp
+from flax import struct
+
+from astrojax import math as amath
+from astrojax.state.state import PosVel, TimeDerivatives
 
 
-def ang_to_quat(ang: jp.ndarray) -> jp.ndarray:
-    return jp.array([0, ang[0], ang[1], ang[2]])
-
-
-def quat_mul(u: jp.ndarray, v: jp.ndarray) -> jp.ndarray:
-    """Multiplies two quaternions.
-    Args:
-      u: (4,) quaternion (w,x,y,z)
-      v: (4,) quaternion (w,x,y,z)
-    Returns:
-      A quaternion u * v.
-    """
-    return jp.array([
-        u[0] * v[0] - u[1] * v[1] - u[2] * v[2] - u[3] * v[3],
-        u[0] * v[1] + u[1] * v[0] + u[2] * v[3] - u[3] * v[2],
-        u[0] * v[2] - u[1] * v[3] + u[2] * v[0] + u[3] * v[1],
-        u[0] * v[3] + u[1] * v[2] - u[2] * v[1] + u[3] * v[0],
-    ])
-
-
-@pytree.register
+@struct.dataclass
 class Integrator:
-    """
-    We update the state of the system by linearing the update equations
-    """
+    """Fixed-step integrator for PosVel multi-body systems."""
 
-    def __init__(self, dt: float, num_bodies: int):
-        self.dt = dt
-        self.pos_mask = 1. * jp.logical_not(jp.zeros((num_bodies, 3,)))
-        self.rot_mask = 1. * jp.logical_not(jp.zeros((num_bodies, 3,)))
-        self.quat_mask = 1. * jp.logical_not(jp.zeros((num_bodies, 4,)))
+    dt: float
 
     def kinetic(self, qp: PosVel) -> PosVel:
+        """Advance positions and scalar-first attitudes by one dt step."""
+        pos = qp.pos + qp.vel * self.dt
+        q_dot = amath.quat_derivative(qp.rot, qp.ang)
+        rot = amath.quat_normalize(qp.rot + q_dot * self.dt)
+        return qp.replace(rot=rot, pos=pos)
 
-        @jp.vmap
-        def op(qp, pos_mask, rot_mask) -> PosVel:
-            pos = qp.pos + qp.vel * self.dt * pos_mask
-            rot_at_ang_quat = ang_to_quat(qp.ang * rot_mask) * 0.5 * self.dt
-            rot = qp.rot + quat_mul(rot_at_ang_quat, qp.rot)
-            rot = rot / jp.norm(rot)
-            return PosVel(rot, pos, qp.vel, qp.ang)
-        return op(qp, self.pos_mask, self.rot_mask)
+    def update(self, qp: PosVel, acc_p: TimeDerivatives) -> PosVel:
+        """Advance linear and angular velocities by acc_p * dt."""
+        return qp.replace(
+            vel=qp.vel + acc_p.vel * self.dt,
+            ang=qp.ang + acc_p.ang * self.dt,
+        )
 
-    def update(self,
-               qp: PosVel,
-               acc_p: Optional[TimeDerivatives] = None,
-               vel_p: Optional[TimeDerivatives] = None,
-               pos_q: Optional[Pos] = None) -> PosVel:
-        """Performs an arg dependent integrator step.
-        Args:
-          qp: State data to be integrated
-          acc_p: Acceleration level updates to apply to qp
-          vel_p: Velocity level updates to apply to qp
-          pos_q: Position level updates to apply to qp
-        Returns:
-          State data advanced by one potential integration step.
-        """
+    def rk4_step(
+        self,
+        qp: PosVel,
+        accel_fn: Callable[[PosVel], TimeDerivatives],
+    ) -> PosVel:
+        """4th-order Runge-Kutta step for PosVel given an acceleration function."""
+        dt = self.dt
 
-        @jp.vmap
-        def op_acc(qp, dp) -> PosVel:
-            vel = qp.vel
-            vel += dp.vel * self.dt
-            ang = qp.ang
-            ang += dp.ang * self.dt
-            return PosVel(pos=qp.pos, rot=qp.rot, vel=vel, ang=ang)
+        def deriv(s: PosVel) -> PosVel:
+            acc = accel_fn(s)
+            return PosVel(
+                rot=amath.quat_derivative(s.rot, s.ang),
+                pos=s.vel,
+                vel=acc.vel,
+                ang=acc.ang,
+            )
 
-        @jp.vmap
-        def op_vel(qp, dp) -> PosVel:
-            vel = (qp.vel + dp.vel)
-            ang = (qp.ang + dp.ang)
-            return PosVel(pos=qp.pos, rot=qp.rot, vel=vel, ang=ang)
+        def add(a: PosVel, b: PosVel, scale: float) -> PosVel:
+            return jax.tree.map(lambda x, y: x + scale * y, a, b)
 
-        @jp.vmap
-        def op_pos(qp, dq) -> PosVel:
-            qp = PosVel(
-                pos=qp.pos + dq.pos,
-                rot=qp.rot + dq.rot,
-                ang=qp.ang,
-                vel=qp.vel)
-            return qp
-
-        if acc_p:
-            return op_acc(qp, acc_p)
-        elif vel_p:
-            return op_vel(qp, vel_p)
-        elif pos_q:
-            return op_pos(qp, pos_q)
-        else:
-            return qp
+        k1 = deriv(qp)
+        k2 = deriv(add(qp, k1, 0.5 * dt))
+        k3 = deriv(add(qp, k2, 0.5 * dt))
+        k4 = deriv(add(qp, k3, dt))
+        inc = jax.tree.map(lambda a, b, c, d: (a + 2.0 * b + 2.0 * c + d) / 6.0, k1, k2, k3, k4)
+        nxt = add(qp, inc, dt)
+        return nxt.replace(rot=amath.quat_normalize(nxt.rot))

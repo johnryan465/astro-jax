@@ -1,12 +1,11 @@
-import jumpy as jp
+from __future__ import annotations
 
-from flax import struct
+from dataclasses import dataclass
+
+import jax.numpy as jnp
 
 
-@struct.dataclass
-class ForceConfig(object):
-    """
-    Velocities of some object with respect to some frame.
-    """
-    strength: jp.ndarray
+@dataclass(frozen=True)
+class ForceConfig:
+    strength: jnp.ndarray
     body: str

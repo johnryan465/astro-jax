@@ -1,14 +1,13 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
 
-from astrojax.state import PosVel
-from astrojax.state import TimeDerivatives
+import jax.numpy as jnp
 
-import jumpy as jp
-
-from abc import ABC
+from astrojax.state.state import PosVel, TimeDerivatives
 
 
 class Actuator(ABC):
     @abstractmethod
-    def apply(self, state: PosVel, actions: jp.ndarray) -> TimeDerivatives:
+    def apply(self, state: PosVel, actions: jnp.ndarray) -> TimeDerivatives:
         pass

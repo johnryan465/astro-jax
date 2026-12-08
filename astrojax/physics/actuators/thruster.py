@@ -1,45 +1,41 @@
-from abc import ABC, abstractmethod
+"""Translational thruster actuator (pure JAX)."""
+
+from __future__ import annotations
+
+from typing import Sequence
+
+import jax
+import jax.numpy as jnp
+from flax import struct
+
 from astrojax.physics.actuators.actuators import Actuator
-
 from astrojax.physics.bodies import Body
-from astrojax.physics.forces import ForceConfig
-from astrojax.state import PosVel
-from astrojax.state import TimeDerivatives
-
-import jumpy as jp
-
-from brax import pytree
-from typing import List, Tuple
-from abc import ABC
+from astrojax.physics.forces.forces_config import ForceConfig
+from astrojax.state.state import PosVel, TimeDerivatives
 
 
-@pytree.register
+@struct.dataclass
 class Thruster(Actuator):
-    """Applies a thrust to a body."""
+    body_idx: jnp.ndarray  # (A,) int32
+    body_mass: jnp.ndarray  # (A,)
+    strength: jnp.ndarray  # (A, 3)
+    act_index: jnp.ndarray  # (A, 3) int32
 
-    def __init__(self, forces: List[ForceConfig], body: Body, act_index: List[Tuple[int, int]]):
-        self.body = jp.take(body, [body.index[f.body] for f in forces])
-        self.strength = jp.array([f.strength for f in forces])
-        self.act_index = jp.array(act_index)
+    @classmethod
+    def from_configs(
+        cls, forces: Sequence[ForceConfig], body: Body, act_index: Sequence[tuple[int, int, int]]
+    ) -> Thruster:
+        b_idx = jnp.array([body.index[f.body] for f in forces], dtype=jnp.int32)
+        return cls(
+            body_idx=b_idx,
+            body_mass=body.mass[b_idx],
+            strength=jnp.stack([jnp.asarray(f.strength, dtype=jnp.float32) for f in forces]),
+            act_index=jnp.array(act_index, dtype=jnp.int32),
+        )
 
-    def apply_reduced(self, force: jp.ndarray) -> Tuple[jp.ndarray, jp.ndarray]:
-        dvel = force * self.strength / self.body.mass
-        return dvel, jp.zeros_like(dvel)
-
-    def apply(self, qp: PosVel, force_data: jp.ndarray) -> TimeDerivatives:
-        """Applies a force to a body.
-        Args:
-          qp: State data for system
-          force_data: Data specifying the force to apply to a body.
-        Returns:
-          dP: The impulses that result from apply a force to the body.
-        """
-
-        force_data = jp.take(force_data, self.act_index)
-        dvel, dang = jp.vmap(type(self).apply_reduced)(self, force_data)
-
-        # sum together all impulse contributions to all parts effected by forces
-        dvel = jp.segment_sum(dvel, self.body.idx, qp.pos.shape[0])
-        dang = jp.segment_sum(dang, self.body.idx, qp.pos.shape[0])
-
-        return TimeDerivatives(vel=dvel, ang=dang)
+    def apply(self, qp: PosVel, force_data: jnp.ndarray) -> TimeDerivatives:
+        act_slice = force_data[self.act_index]  # (A, 3)
+        dvel = act_slice * self.strength / self.body_mass[:, None]
+        n_bodies = qp.pos.shape[0]
+        total_dvel = jax.ops.segment_sum(dvel, self.body_idx, n_bodies)
+        return TimeDerivatives(vel=total_dvel, ang=jnp.zeros_like(qp.ang))

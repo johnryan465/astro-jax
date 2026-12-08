@@ -1,6 +1,3 @@
-"""
-This module encapsulates the state of simulation in a single object
-for efficient simulation.
-"""
+from astrojax.state.state import Pos, PosVel, SatelliteState, TimeDerivatives
 
-from .state import Pos, PosVel, TimeDerivatives
+__all__ = ["Pos", "PosVel", "SatelliteState", "TimeDerivatives"]

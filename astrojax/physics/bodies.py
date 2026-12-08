@@ -1,48 +1,51 @@
+"""Rigid body definitions for multi-body systems in astro-jax."""
+
+from __future__ import annotations
+
 from dataclasses import dataclass
-from typing import List
+from typing import Sequence
+
+import jax.numpy as jnp
+from flax import struct
 
 from astrojax.state.state import PosVel, TimeDerivatives
-import jumpy as jp
-from brax import pytree
 
 
-@dataclass
+@dataclass(frozen=True)
 class BodyConfig:
     mass: float
-    inertia: jp.ndarray
+    inertia: jnp.ndarray  # (3, 3) inertia tensor in body frame (kg*m^2)
     name: str
-    frozen: bool
+    frozen: bool = False
 
 
-@pytree.register
+@struct.dataclass
 class Body:
-    """
-    A body is a solid, non-deformable object with some mass and shape.
-    Attributes:
-      idx: Index of where body is found in the system.
-      inertia: (3, 3) Inverse Inertia matrix represented in body frame.
-      mass: Mass of the body.
-      active: whether the body is effected by physics calculations
-      index: name->index dict for looking up body names
-    """
-    __pytree_ignore__ = ('index',)
+    """Vectorized rigid-body parameters stored as JAX arrays."""
 
-    def __init__(self, bodies: List[BodyConfig]):
-        self.idx = jp.arange(0, len(bodies))
-        self.inertia = jp.inv(jp.array([b.inertia for b in bodies]))
-        self.mass = jp.array([b.mass for b in bodies])
-        self.active = jp.array([0.0 if b.frozen else 1.0 for b in bodies])
-        self.index = {b.name: i for i, b in enumerate(bodies)}
+    idx: jnp.ndarray  # (N,) int32
+    mass: jnp.ndarray  # (N,) float
+    inertia: jnp.ndarray  # (N, 3, 3) inertia tensor
+    inv_inertia: jnp.ndarray  # (N, 3, 3) inverse inertia tensor
+    active: jnp.ndarray  # (N,) 1.0 if dynamic else 0.0
+    index: dict[str, int] = struct.field(pytree_node=False)
 
-    def impulse(self, qp: PosVel, impulse: jp.ndarray, pos: jp.ndarray) -> TimeDerivatives:
-        """Calculates updates to state information based on an impulse.
-        Args:
-          qp: State data of the system
-          impulse: Impulse vector
-          pos: Location of the impulse relative to the body's center of mass
-        Returns:
-          dP: An impulse to apply to this body
-        """
+    @classmethod
+    def from_configs(cls, bodies: Sequence[BodyConfig]) -> Body:
+        inertias = jnp.stack([jnp.asarray(b.inertia, dtype=jnp.float32) for b in bodies])
+        return cls(
+            idx=jnp.arange(len(bodies), dtype=jnp.int32),
+            mass=jnp.array([b.mass for b in bodies]),
+            inertia=inertias,
+            inv_inertia=jnp.linalg.inv(inertias),
+            active=jnp.array([0.0 if b.frozen else 1.0 for b in bodies]),
+            index={b.name: i for i, b in enumerate(bodies)},
+        )
+
+    def impulse(self, qp: PosVel, impulse: jnp.ndarray, pos: jnp.ndarray) -> TimeDerivatives:
+        """Linear & angular velocity increments from an impulse applied at world position `pos`."""
         dvel = impulse / self.mass
-        dang = self.inertia * jp.cross(pos - qp.pos, impulse)
+        torque_impulse = jnp.cross(pos - qp.pos, impulse)
+        # Matrix-vector multiply (fixes 2022 elementwise `*` bug)
+        dang = self.inv_inertia @ torque_impulse
         return TimeDerivatives(vel=dvel, ang=dang)
